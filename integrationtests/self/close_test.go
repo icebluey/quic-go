@@ -3,7 +3,6 @@ package self_test
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -13,6 +12,7 @@ import (
 	quicproxy "github.com/quic-go/quic-go/integrationtests/tools/proxy"
 	"github.com/quic-go/quic-go/internal/protocol"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,7 +31,7 @@ func TestConnectionCloseRetransmission(t *testing.T) {
 		Conn:       newUDPConnLocalhost(t),
 		ServerAddr: server.Addr().(*net.UDPAddr),
 		DelayPacket: func(quicproxy.Direction, net.Addr, net.Addr, []byte) time.Duration {
-			return 5 * time.Millisecond // 10ms RTT
+			return scaleDuration(5 * time.Millisecond) // 10ms RTT
 		},
 		DropPacket: func(dir quicproxy.Direction, _, _ net.Addr, b []byte) bool {
 			if drop := drop.Load(); drop && dir == quicproxy.DirectionOutgoing {
@@ -57,7 +57,7 @@ func TestConnectionCloseRetransmission(t *testing.T) {
 	sconn.CloseWithError(1337, "closing")
 
 	// send 100 packets
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		str, err := conn.OpenStream()
 		require.NoError(t, err)
 		_, err = str.Write([]byte("foobar"))
@@ -68,7 +68,7 @@ func TestConnectionCloseRetransmission(t *testing.T) {
 	// Expect retransmissions of the CONNECTION_CLOSE for the
 	// 1st, 2nd, 4th, 8th, 16th, 32th, 64th packet: 7 in total (+1 for the original packet)
 	var packets [][]byte
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		select {
 		case p := <-dropped:
 			packets = append(packets, p)
@@ -94,8 +94,8 @@ func TestDrainServerAcceptQueue(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	// fill up the accept queue
-	conns := make([]quic.Connection, 0, protocol.MaxAcceptQueueSize)
-	for i := 0; i < protocol.MaxAcceptQueueSize; i++ {
+	conns := make([]*quic.Conn, 0, protocol.MaxAcceptQueueSize)
+	for range protocol.MaxAcceptQueueSize {
 		conn, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), getQuicConfig(nil))
 		require.NoError(t, err)
 		conns = append(conns, conn)
@@ -107,9 +107,8 @@ func TestDrainServerAcceptQueue(t *testing.T) {
 		c, err := server.Accept(ctx)
 		require.NoError(t, err)
 		// make sure the connection is not closed
-		require.NoError(t, conns[i].Context().Err(), "client connection closed")
-		require.NoError(t, c.Context().Err(), "server connection closed")
-		conns[i].CloseWithError(0, "")
+		require.NoError(t, context.Cause(conns[i].Context()), "client connection closed")
+		require.NoError(t, context.Cause(c.Context()), "server connection closed")
 		c.CloseWithError(0, "")
 	}
 	_, err = server.Accept(ctx)
@@ -166,8 +165,7 @@ func TestTransportClose(t *testing.T) {
 		t.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
 
 		bc := newBrokenConn(newUDPConnLocalhost(t))
-		testErr := errors.New("test error")
-		testTransportClose(t, bc, func() { bc.Break(testErr) }, testErr)
+		testTransportClose(t, bc, func() { bc.Break(assert.AnError) }, assert.AnError)
 	})
 }
 

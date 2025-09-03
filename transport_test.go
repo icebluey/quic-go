@@ -5,7 +5,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"math"
 	"net"
+	"runtime"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -17,6 +20,7 @@ import (
 	"github.com/quic-go/quic-go/internal/wire"
 	"github.com/quic-go/quic-go/logging"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 )
@@ -46,52 +50,32 @@ type mockPacketHandler struct {
 	destruction chan<- error
 }
 
-func (h *mockPacketHandler) handlePacket(p receivedPacket)                        { h.packets <- p }
-func (h *mockPacketHandler) destroy(err error)                                    { h.destruction <- err }
+func (h *mockPacketHandler) handlePacket(p receivedPacket) {
+	h.packets <- p
+}
+
+func (h *mockPacketHandler) destroy(err error) {
+	if h.destruction != nil {
+		h.destruction <- err
+	}
+}
+
 func (h *mockPacketHandler) closeWithTransportError(code qerr.TransportErrorCode) {}
 
-func getPacket(t *testing.T, connID protocol.ConnectionID) []byte {
-	return getPacketWithPacketType(t, connID, protocol.PacketTypeHandshake, 2)
-}
-
-func getPacketWithPacketType(t *testing.T, connID protocol.ConnectionID, typ protocol.PacketType, length protocol.ByteCount) []byte {
-	t.Helper()
-	b, err := (&wire.ExtendedHeader{
-		Header: wire.Header{
-			Type:             typ,
-			DestConnectionID: connID,
-			Length:           length,
-			Version:          protocol.Version1,
-		},
-		PacketNumberLen: protocol.PacketNumberLen2,
-	}).Append(nil, protocol.Version1)
-	require.NoError(t, err)
-	return append(b, bytes.Repeat([]byte{42}, int(length)-2)...)
-}
-
 func TestTransportPacketHandling(t *testing.T) {
-	mockCtrl := gomock.NewController(t)
-	phm := NewMockPacketHandlerManager(mockCtrl)
-
-	tr := &Transport{
-		Conn:       newUDPConnLocalhost(t),
-		handlerMap: phm,
-	}
+	tr := &Transport{Conn: newUDPConnLocalhost(t)}
 	tr.init(true)
-	defer func() {
-		phm.EXPECT().Close(gomock.Any())
-		tr.Close()
-	}()
+	defer tr.Close()
 
 	connID1 := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8})
 	connID2 := protocol.ParseConnectionID([]byte{8, 7, 6, 5, 4, 3, 2, 1})
 
 	connChan1 := make(chan receivedPacket, 1)
 	conn1 := &mockPacketHandler{packets: connChan1}
-	phm.EXPECT().Get(connID1).Return(conn1, true)
+	(*packetHandlerMap)(tr).Add(connID1, conn1)
 	connChan2 := make(chan receivedPacket, 1)
 	conn2 := &mockPacketHandler{packets: connChan2}
-	phm.EXPECT().Get(connID2).Return(conn2, true)
+	(*packetHandlerMap)(tr).Add(connID2, conn2)
 
 	conn := newUDPConnLocalhost(t)
 	_, err := conn.WriteTo(getPacket(t, connID1), tr.Conn.LocalAddr())
@@ -157,51 +141,49 @@ func TestTransportAndDialConcurrentClose(t *testing.T) {
 }
 
 func TestTransportErrFromConn(t *testing.T) {
-	mockCtrl := gomock.NewController(t)
-	phm := NewMockPacketHandlerManager(mockCtrl)
-	readErrChan := make(chan error, 2)
-	conn := &mockPacketConn{readErrs: readErrChan, localAddr: &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1234}}
-	tr := Transport{Conn: conn, handlerMap: phm}
-	defer tr.Close()
+	t.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
 
+	readErrChan := make(chan error, 2)
+	tr := Transport{
+		Conn: &mockPacketConn{
+			readErrs:  readErrChan,
+			localAddr: &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1234},
+		},
+	}
+	defer tr.Close()
 	tr.init(true)
-	tr.handlerMap = phm
+
+	errChan := make(chan error, 1)
+	ph := &mockPacketHandler{destruction: errChan}
+	(*packetHandlerMap)(&tr).Add(protocol.ParseConnectionID([]byte{1, 2, 3, 4}), ph)
 
 	// temporary errors don't lead to a shutdown...
 	var tempErr deadlineError
 	require.True(t, tempErr.Temporary())
 	readErrChan <- tempErr
 	// don't expect any calls to phm.Close
-	time.Sleep(scaleDuration(20 * time.Millisecond))
+	time.Sleep(scaleDuration(10 * time.Millisecond))
 
 	// ...but non-temporary errors do
-	done := make(chan struct{})
-	phm.EXPECT().Close(gomock.Any()).Do(func(error) { close(done) })
 	readErrChan <- errors.New("read failed")
 	select {
-	case <-done:
+	case err := <-errChan:
+		require.ErrorIs(t, err, ErrTransportClosed)
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}
 
 	_, err := tr.Listen(&tls.Config{}, nil)
-	require.Error(t, err)
 	require.ErrorIs(t, err, ErrTransportClosed)
 }
 
 func TestTransportStatelessResetReceiving(t *testing.T) {
-	mockCtrl := gomock.NewController(t)
-	phm := NewMockPacketHandlerManager(mockCtrl)
 	tr := &Transport{
 		Conn:               newUDPConnLocalhost(t),
 		ConnectionIDLength: 4,
-		handlerMap:         phm,
 	}
 	tr.init(true)
-	defer func() {
-		phm.EXPECT().Close(gomock.Any())
-		tr.Close()
-	}()
+	defer tr.Close()
 
 	connID := protocol.ParseConnectionID([]byte{9, 10, 11, 12})
 	// now send a packet with a connection ID that doesn't exist
@@ -212,10 +194,7 @@ func TestTransportStatelessResetReceiving(t *testing.T) {
 
 	destroyChan := make(chan error, 1)
 	conn1 := &mockPacketHandler{destruction: destroyChan}
-	gomock.InOrder(
-		phm.EXPECT().Get(connID), // no handler for this connection ID
-		phm.EXPECT().GetByResetToken(token).Return(conn1, true),
-	)
+	(*packetHandlerMap)(tr).AddResetToken(token, conn1)
 
 	conn := newUDPConnLocalhost(t)
 	_, err = conn.WriteTo(b, tr.Conn.LocalAddr())
@@ -223,7 +202,7 @@ func TestTransportStatelessResetReceiving(t *testing.T) {
 
 	select {
 	case err := <-destroyChan:
-		require.Error(t, err)
+		require.ErrorIs(t, err, &qerr.StatelessResetError{})
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}
@@ -231,25 +210,20 @@ func TestTransportStatelessResetReceiving(t *testing.T) {
 
 func TestTransportStatelessResetSending(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
-	phm := NewMockPacketHandlerManager(mockCtrl)
 	tracer, mockTracer := mocklogging.NewMockTracer(mockCtrl)
 	tr := &Transport{
 		Conn:               newUDPConnLocalhost(t),
 		ConnectionIDLength: 4,
 		StatelessResetKey:  &StatelessResetKey{1, 2, 3, 4},
-		handlerMap:         phm,
 		Tracer:             tracer,
 	}
 	tr.init(true)
 	defer func() {
 		mockTracer.EXPECT().Close()
-		phm.EXPECT().Close(gomock.Any())
 		tr.Close()
 	}()
 
 	connID := protocol.ParseConnectionID([]byte{9, 10, 11, 12})
-	phm.EXPECT().Get(connID) // no handler for this connection ID
-	phm.EXPECT().GetByResetToken(gomock.Any())
 
 	// now send a packet with a connection ID that doesn't exist
 	b, err := wire.AppendShortHeader(nil, connID, 1337, 2, protocol.KeyPhaseOne)
@@ -273,8 +247,6 @@ func TestTransportStatelessResetSending(t *testing.T) {
 	require.True(t, mockCtrl.Satisfied())
 
 	// but a stateless reset is sent for packets larger than MinStatelessResetSize
-	phm.EXPECT().Get(connID) // no handler for this connection ID
-	phm.EXPECT().GetByResetToken(gomock.Any())
 	_, err = conn.WriteTo(append(b, make([]byte, protocol.MinStatelessResetSize-len(b)+1)...), tr.Conn.LocalAddr())
 	require.NoError(t, err)
 	conn.SetReadDeadline(time.Now().Add(time.Second))
@@ -286,7 +258,7 @@ func TestTransportStatelessResetSending(t *testing.T) {
 	require.Contains(t, string(p[:n]), string(srt[:]))
 }
 
-func TestTransportDropsUnparseableQUICPackets(t *testing.T) {
+func TestTransportUnparseableQUICPackets(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	tracer, mockTracer := mocklogging.NewMockTracer(mockCtrl)
 	tr := &Transport{
@@ -427,7 +399,7 @@ func TestTransportNonQUICPackets(t *testing.T) {
 
 type faultySyscallConn struct{ net.PacketConn }
 
-func (c *faultySyscallConn) SyscallConn() (syscall.RawConn, error) { return nil, errors.New("mocked") }
+func (c *faultySyscallConn) SyscallConn() (syscall.RawConn, error) { return nil, assert.AnError }
 
 func TestTransportFaultySyscallConn(t *testing.T) {
 	syscallconn := &faultySyscallConn{PacketConn: newUDPConnLocalhost(t)}
@@ -435,7 +407,7 @@ func TestTransportFaultySyscallConn(t *testing.T) {
 	tr := &Transport{Conn: syscallconn}
 	_, err := tr.Listen(&tls.Config{}, nil)
 	require.Error(t, err)
-	require.ErrorContains(t, err, "mocked")
+	require.ErrorIs(t, err, assert.AnError)
 }
 
 func TestTransportSetTLSConfigServerName(t *testing.T) {
@@ -491,26 +463,26 @@ func testTransportDial(t *testing.T, early bool) {
 	originalClientConnConstructor := newClientConnection
 	t.Cleanup(func() { newClientConnection = originalClientConnConstructor })
 
-	mockCtrl := gomock.NewController(t)
-	conn := NewMockQUICConn(mockCtrl)
+	var conn *connTestHooks
 	handshakeChan := make(chan struct{})
-	if early {
-		conn.EXPECT().earlyConnReady().Return(handshakeChan)
-		conn.EXPECT().HandshakeComplete().Return(make(chan struct{}))
-	} else {
-		conn.EXPECT().HandshakeComplete().Return(handshakeChan)
-	}
 	blockRun := make(chan struct{})
-	conn.EXPECT().run().DoAndReturn(func() error {
-		<-blockRun
-		return errors.New("done")
-	})
+	if early {
+		conn = &connTestHooks{
+			earlyConnReady:    func() <-chan struct{} { return handshakeChan },
+			handshakeComplete: func() <-chan struct{} { return make(chan struct{}) },
+		}
+	} else {
+		conn = &connTestHooks{
+			handshakeComplete: func() <-chan struct{} { return handshakeChan },
+		}
+	}
+	conn.run = func() error { <-blockRun; return errors.New("done") }
 	defer close(blockRun)
 
 	newClientConnection = func(
 		_ context.Context,
 		_ sendConn,
-		_ *Transport,
+		_ connRunner,
 		_ protocol.ConnectionID,
 		_ protocol.ConnectionID,
 		_ ConnectionIDGenerator,
@@ -523,8 +495,8 @@ func testTransportDial(t *testing.T, early bool) {
 		_ *logging.ConnectionTracer,
 		_ utils.Logger,
 		_ protocol.Version,
-	) quicConn {
-		return conn
+	) *wrappedConn {
+		return &wrappedConn{testHooks: conn}
 	}
 
 	tr := &Transport{Conn: newUDPConnLocalhost(t)}
@@ -554,25 +526,20 @@ func testTransportDial(t *testing.T, early bool) {
 		require.NoError(t, err)
 	case <-time.After(time.Second):
 	}
-
-	// for test tear-down
-	conn.EXPECT().destroy(gomock.Any()).AnyTimes()
 }
 
 func TestTransportDialingVersionNegotiation(t *testing.T) {
 	originalClientConnConstructor := newClientConnection
 	t.Cleanup(func() { newClientConnection = originalClientConnConstructor })
 
-	// connID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8})
-	mockCtrl := gomock.NewController(t)
-	// runner := NewMockConnRunner(mockCtrl)
-	conn := NewMockQUICConn(mockCtrl)
-	conn.EXPECT().HandshakeComplete().Return(make(chan struct{}))
-	conn.EXPECT().run().Return(&errCloseForRecreating{nextPacketNumber: 109, nextVersion: 789})
-
-	conn2 := NewMockQUICConn(mockCtrl)
-	conn2.EXPECT().HandshakeComplete().Return(make(chan struct{}))
-	conn2.EXPECT().run().Return(errors.New("test done"))
+	conn := &connTestHooks{
+		handshakeComplete: func() <-chan struct{} { return make(chan struct{}) },
+		run:               func() error { return &errCloseForRecreating{nextPacketNumber: 109, nextVersion: 789} },
+	}
+	conn2 := &connTestHooks{
+		handshakeComplete: func() <-chan struct{} { return make(chan struct{}) },
+		run:               func() error { return assert.AnError },
+	}
 
 	type connParams struct {
 		pn                   protocol.PacketNumber
@@ -585,7 +552,7 @@ func TestTransportDialingVersionNegotiation(t *testing.T) {
 	newClientConnection = func(
 		_ context.Context,
 		_ sendConn,
-		_ *Transport,
+		_ connRunner,
 		_ protocol.ConnectionID,
 		_ protocol.ConnectionID,
 		_ ConnectionIDGenerator,
@@ -598,13 +565,13 @@ func TestTransportDialingVersionNegotiation(t *testing.T) {
 		_ *logging.ConnectionTracer,
 		_ utils.Logger,
 		v protocol.Version,
-	) quicConn {
+	) *wrappedConn {
 		connChan <- connParams{pn: pn, hasNegotiatedVersion: hasNegotiatedVersion, version: v}
 		if counter == 0 {
 			counter++
-			return conn
+			return &wrappedConn{testHooks: conn}
 		}
-		return conn2
+		return &wrappedConn{testHooks: conn2}
 	}
 
 	tr := &Transport{Conn: newUDPConnLocalhost(t)}
@@ -612,7 +579,7 @@ func TestTransportDialingVersionNegotiation(t *testing.T) {
 	defer tr.Close()
 
 	_, err := tr.Dial(context.Background(), nil, &tls.Config{}, nil)
-	require.EqualError(t, err, "test done")
+	require.ErrorIs(t, err, assert.AnError)
 
 	select {
 	case params := <-connChan:
@@ -630,8 +597,105 @@ func TestTransportDialingVersionNegotiation(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}
+}
 
-	// for test tear down
-	conn.EXPECT().destroy(gomock.Any()).AnyTimes()
-	conn2.EXPECT().destroy(gomock.Any()).AnyTimes()
+func TestTransportReplaceWithClosed(t *testing.T) {
+	t.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
+
+	t.Run("local", func(t *testing.T) {
+		testTransportReplaceWithClosed(t, true)
+	})
+	t.Run("remote", func(t *testing.T) {
+		testTransportReplaceWithClosed(t, false)
+	})
+}
+
+func testTransportReplaceWithClosed(t *testing.T, local bool) {
+	srk := StatelessResetKey{1, 2, 3, 4}
+	tr := &Transport{
+		Conn:               newUDPConnLocalhost(t),
+		ConnectionIDLength: 4,
+		StatelessResetKey:  &srk,
+	}
+	tr.init(true)
+	defer tr.Close()
+
+	dur := scaleDuration(20 * time.Millisecond)
+
+	var closePacket []byte
+	if local {
+		closePacket = []byte("foobar")
+	}
+
+	handler := &mockPacketHandler{}
+	connID := protocol.ParseConnectionID([]byte{4, 3, 2, 1})
+	m := (*packetHandlerMap)(tr)
+	require.True(t, m.Add(connID, handler))
+	m.ReplaceWithClosed([]protocol.ConnectionID{connID}, closePacket, dur)
+
+	p := make([]byte, 100)
+	p[0] = 0x40 // QUIC bit
+	copy(p[1:], connID.Bytes())
+
+	conn := newUDPConnLocalhost(t)
+	var sent atomic.Int64
+	errChan := make(chan error, 1)
+	stopSending := make(chan struct{})
+	go func() {
+		defer close(errChan)
+		ticker := time.NewTicker(dur / 50)
+		timeout := time.NewTimer(scaleDuration(time.Second))
+		for {
+			select {
+			case <-stopSending:
+				return
+			case <-timeout.C:
+				errChan <- errors.New("timeout")
+				return
+			case <-ticker.C:
+			}
+			if _, err := conn.WriteTo(p, tr.Conn.LocalAddr()); err != nil {
+				errChan <- err
+				return
+			}
+			sent.Add(1)
+		}
+	}()
+
+	// For locally closed connections, CONNECTION_CLOSE packets are sent with an exponential backoff
+	var received int
+	conn.SetReadDeadline(time.Now().Add(scaleDuration(time.Second)))
+	for {
+		b := make([]byte, 100)
+		n, _, err := conn.ReadFrom(b)
+		require.NoError(t, err)
+		// at some point, the connection is cleaned up, and we'll receive a stateless reset
+		if !bytes.Equal(b[:n], []byte("foobar")) {
+			require.GreaterOrEqual(t, n, protocol.MinStatelessResetSize)
+			close(stopSending) // stop sending packets
+			break
+		}
+		received++
+	}
+
+	select {
+	case err := <-errChan:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+
+	numSent := sent.Load()
+	if !local {
+		require.Zero(t, received)
+		t.Logf("sent %d packets", numSent)
+		return
+	}
+	t.Logf("sent %d packets, received %d CONNECTION_CLOSE copies", numSent, received)
+	// timer resolution on Windows is terrible
+	if runtime.GOOS != "windows" {
+		require.GreaterOrEqual(t, numSent, int64(8))
+	}
+	require.GreaterOrEqual(t, received, int(math.Floor(math.Log2(float64(numSent)))))
+	require.LessOrEqual(t, received, int(math.Ceil(math.Log2(float64(numSent)))))
 }

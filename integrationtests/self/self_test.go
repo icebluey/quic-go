@@ -1,7 +1,6 @@
 package self_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -11,13 +10,13 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
-	"runtime/pprof"
+	"runtime"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/integrationtests/tools"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/wire"
@@ -161,18 +160,6 @@ func newUDPConnLocalhost(t testing.TB) *net.UDPConn {
 	return conn
 }
 
-func areHandshakesRunning() bool {
-	var b bytes.Buffer
-	pprof.Lookup("goroutine").WriteTo(&b, 1)
-	return strings.Contains(b.String(), "RunHandshake")
-}
-
-func areTransportsRunning() bool {
-	var b bytes.Buffer
-	pprof.Lookup("goroutine").WriteTo(&b, 1)
-	return strings.Contains(b.String(), "quic-go.(*Transport).listen")
-}
-
 func TestMain(m *testing.M) {
 	var versionParam string
 	flag.StringVar(&versionParam, "version", "1", "QUIC version")
@@ -190,19 +177,7 @@ func TestMain(m *testing.M) {
 	}
 	fmt.Printf("using QUIC version: %s\n", version)
 
-	status := m.Run()
-	if status != 0 {
-		os.Exit(status)
-	}
-	if areHandshakesRunning() {
-		fmt.Println("stray handshake goroutines found")
-		os.Exit(1)
-	}
-	if areTransportsRunning() {
-		fmt.Println("stray transport goroutines found")
-		os.Exit(1)
-	}
-	os.Exit(status)
+	os.Exit(m.Run())
 }
 
 func scaleDuration(d time.Duration) time.Duration {
@@ -324,4 +299,24 @@ func contains0RTTPacket(data []byte) bool {
 		data = rest
 	}
 	return false
+}
+
+// addDialCallback explicitly adds the http3.Transport's Dial callback.
+// This is needed since dialing on dual-stack sockets is flaky on macOS,
+// see https://github.com/golang/go/issues/67226.
+func addDialCallback(t *testing.T, tr *http3.Transport) {
+	t.Helper()
+
+	if runtime.GOOS != "darwin" {
+		return
+	}
+
+	require.Nil(t, tr.Dial)
+	tr.Dial = func(ctx context.Context, addr string, tlsConf *tls.Config, conf *quic.Config) (*quic.Conn, error) {
+		a, err := net.ResolveUDPAddr("udp", addr)
+		if err != nil {
+			return nil, err
+		}
+		return quic.DialEarly(ctx, newUDPConnLocalhost(t), a, tlsConf, conf)
+	}
 }

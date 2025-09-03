@@ -420,7 +420,7 @@ func testFaultyPacketConn(t *testing.T, pers protocol.Perspective) {
 		return err
 	}
 
-	runClient := func(conn quic.Connection) error {
+	runClient := func(conn *quic.Conn) error {
 		str, err := conn.AcceptUniStream(context.Background())
 		if err != nil {
 			return err
@@ -497,8 +497,6 @@ func testFaultyPacketConn(t *testing.T, pers protocol.Perspective) {
 		require.True(t, errors.As(clientErr, &nerr))
 		require.True(t, nerr.Timeout())
 	}
-
-	require.Eventually(t, func() bool { return !areHandshakesRunning() }, 5*handshakeTimeout, 5*time.Millisecond)
 
 	select {
 	case serverErr := <-serverErrChan: // The handshake completed on the server side.
